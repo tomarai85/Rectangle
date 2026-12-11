@@ -548,6 +548,13 @@ enum DividerStep {
     static let shares: [CGFloat] = [1.0 / 5, 1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4, 4.0 / 5]
     static let settle: TimeInterval = 0.15
 
+    /// One clean move per window: a window that grows moves first and then widens, one that shrinks
+    /// narrows first and then moves, so it never pokes past the screen edge or over its neighbor.
+    private static func place(_ element: AccessibilityElement, _ rect: CGRect) {
+        let growing = rect.width > element.frame.width
+        element.setFrame(rect, adjustSizeFirst: !growing)
+    }
+
     struct Other {
         let element: AccessibilityElement
         let frame: CGRect
@@ -564,6 +571,8 @@ enum DividerStep {
     }
 
     private static var pending: Pending?
+    /// The last applied split, trusted for a second while slow apps are still catching up to it.
+    private static var lastState: Pending?
     private static var lastApplied = Date.distantPast
     private static var scheduled: DispatchWorkItem?
     /// Widths a window refused to go below, learned when it pushed back.
@@ -586,6 +595,8 @@ enum DividerStep {
         var state: Pending
         if let current = pending, current.focusedId == focusedId {
             state = current
+        } else if let recent = lastState, recent.focusedId == focusedId, Date().timeIntervalSince(lastApplied) < 1.0 {
+            state = recent
         } else {
             let focusedFrame = focused.frame.screenFlipped
             let center = CGPoint(x: focusedFrame.midX, y: focusedFrame.midY)
@@ -627,6 +638,7 @@ enum DividerStep {
     private static func apply() {
         guard let state = pending else { return }
         pending = nil
+        lastState = state
         scheduled = nil
         lastApplied = Date()
         let screen = state.screen
@@ -638,11 +650,11 @@ enum DividerStep {
         let neighborRect = state.focusedIsLeft ? rightRect : leftRect
         // Shrink first, so the two windows never overlap on the way.
         if shrinking {
-            state.focused.setFrame(focusedRect.screenFlipped)
-            state.neighbor.setFrame(neighborRect.screenFlipped)
+            place(state.focused, focusedRect.screenFlipped)
+            place(state.neighbor, neighborRect.screenFlipped)
         } else {
-            state.neighbor.setFrame(neighborRect.screenFlipped)
-            state.focused.setFrame(focusedRect.screenFlipped)
+            place(state.neighbor, neighborRect.screenFlipped)
+            place(state.focused, focusedRect.screenFlipped)
         }
         settleRefusal(state, leftRect: leftRect, rightRect: rightRect)
     }
@@ -660,13 +672,13 @@ enum DividerStep {
         if leftActual.width > leftRect.width + 2 {
             learnedMinWidth[leftId] = leftActual.width
             let x = screen.minX + leftActual.width
-            leftElement.setFrame(CGRect(x: screen.minX, y: screen.minY, width: leftActual.width, height: screen.height).screenFlipped)
-            rightElement.setFrame(CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height).screenFlipped)
+            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: leftActual.width, height: screen.height).screenFlipped)
+            place(rightElement, CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height).screenFlipped)
         } else if rightActual.width > rightRect.width + 2 {
             learnedMinWidth[rightId] = rightActual.width
             let x = screen.maxX - rightActual.width
-            leftElement.setFrame(CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height).screenFlipped)
-            rightElement.setFrame(CGRect(x: x, y: screen.minY, width: rightActual.width, height: screen.height).screenFlipped)
+            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height).screenFlipped)
+            place(rightElement, CGRect(x: x, y: screen.minY, width: rightActual.width, height: screen.height).screenFlipped)
         }
     }
 
