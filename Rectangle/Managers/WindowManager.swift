@@ -126,7 +126,7 @@ class WindowManager {
     /// Returns nil, after beeping, when the action can't be applied to this window.
     private func planMove(_ windowElement: AccessibilityElement, windowId: CGWindowID?,
                           parameters: ExecutionParameters) -> PlannedMove? {
-        let action = parameters.action
+        var action = parameters.action
 
         guard let screens = screenSelector.screens(for: windowElement, windowId: windowId, parameters: parameters) else {
             reject(parameters, reason: "Unable to obtain usable screens")
@@ -158,10 +158,18 @@ class WindowManager {
         let currentNormalizedRect = currentWindowRect.screenFlipped
         let currentWindow = Window(id: windowId, rect: currentNormalizedRect)
 
+        var dividerResult: WindowCalculationResult?
+        if Defaults.moveDividerOnSides.enabled, parameters.source == .keyboardShortcut,
+           let step = DividerStep.plan(action: action, window: currentNormalizedRect,
+                                       screen: usableScreens.currentScreen.adjustedVisibleFrame(ignoreTodo)) {
+            action = step.action
+            dividerResult = WindowCalculationResult(rect: step.rect, screen: usableScreens.currentScreen, resultingAction: step.action)
+        }
+
         let windowCalculation = WindowCalculationFactory.calculationsByAction[action]
 
         let calculationParams = WindowCalculationParameters(window: currentWindow, usableScreens: usableScreens, action: action, lastAction: lastRectangleAction, ignoreTodo: ignoreTodo)
-        guard var calcResult = windowCalculation?.calculate(calculationParams) else {
+        guard var calcResult = dividerResult ?? windowCalculation?.calculate(calculationParams) else {
             reject(parameters, reason: "Nil calculation result")
             return nil
         }
@@ -532,4 +540,31 @@ struct ExecutionParameters {
 enum ExecutionSource {
     case keyboardShortcut, dragToSnap, menuItem, url, titleBar, newWindow
 
+}
+
+/// Moves the divider of a side-by-side split one step toward the pressed arrow:
+/// left:right 1:3, 1:2, 1:1, 2:1, 3:1, stopping at either end.
+enum DividerStep {
+    static let shares: [CGFloat] = [1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4]
+
+    /// The action and frame for a window that already sits on one side of `screen`, or nil for any other window.
+    static func plan(action: WindowAction, window: CGRect, screen: CGRect) -> (action: WindowAction, rect: CGRect)? {
+        guard action == .leftHalf || action == .rightHalf, screen.width > 0 else { return nil }
+        let slack = max(CGFloat(Defaults.gapSize.value) * 2 + 4, 8)
+        let fillsHeight = abs(window.minY - screen.minY) <= slack && abs(window.maxY - screen.maxY) <= slack
+        let onLeft = abs(window.minX - screen.minX) <= slack
+        let onRight = abs(window.maxX - screen.maxX) <= slack
+        guard fillsHeight, onLeft != onRight else { return nil }
+
+        let divider = ((onLeft ? window.maxX : window.minX) - screen.minX) / screen.width
+        let tolerance: CGFloat = 0.02
+        let share = action == .leftHalf
+            ? shares.last { $0 < divider - tolerance } ?? shares[0]
+            : shares.first { $0 > divider + tolerance } ?? shares[shares.count - 1]
+        let x = screen.minX + (screen.width * share).rounded()
+        let rect = onLeft
+            ? CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
+            : CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
+        return (onLeft ? .leftHalf : .rightHalf, rect)
+    }
 }
