@@ -160,10 +160,19 @@ class WindowManager {
 
         var dividerResult: WindowCalculationResult?
         if Defaults.moveDividerOnSides.enabled, parameters.source == .keyboardShortcut,
-           let step = DividerStep.plan(action: action, window: currentNormalizedRect,
-                                       screen: usableScreens.currentScreen.adjustedVisibleFrame(ignoreTodo)) {
-            action = step.action
-            dividerResult = WindowCalculationResult(rect: step.rect, screen: usableScreens.currentScreen, resultingAction: step.action)
+           action == .leftHalf || action == .rightHalf {
+            let screenFrame = usableScreens.currentScreen.adjustedVisibleFrame(ignoreTodo)
+            let others = AccessibilityElement.getAllWindowElements().compactMap { element -> DividerStep.Other? in
+                guard let id = element.getWindowId(), id != windowId,
+                      element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
+                return DividerStep.Other(element: element, frame: element.frame.screenFlipped)
+            }
+            if let step = DividerStep.plan(pressed: action, focused: currentNormalizedRect, others: others, screen: screenFrame) {
+                NSLog("DividerStep \(action.name) share \(step.oldShare) -> \(step.newShare)")
+                step.neighbor.element.setFrame(step.neighborRect.screenFlipped)
+                action = step.focusedAction
+                dividerResult = WindowCalculationResult(rect: step.focusedRect, screen: usableScreens.currentScreen, resultingAction: step.focusedAction)
+            }
         }
 
         let windowCalculation = WindowCalculationFactory.calculationsByAction[action]
@@ -542,29 +551,66 @@ enum ExecutionSource {
 
 }
 
-/// Moves the divider of a side-by-side split one step toward the pressed arrow:
-/// left:right 1:3, 1:2, 1:1, 2:1, 3:1, stopping at either end.
+/// Moves the divider between the focused window and the window beside it one step toward the
+/// pressed arrow: left:right 1:3, 1:2, 1:1, 2:1, 3:1, stopping at either end. Which of the two is
+/// focused does not matter. The pair is judged by ratio, not by exact pixels.
 enum DividerStep {
     static let shares: [CGFloat] = [1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4]
 
-    /// The action and frame for a window that already sits on one side of `screen`, or nil for any other window.
-    static func plan(action: WindowAction, window: CGRect, screen: CGRect) -> (action: WindowAction, rect: CGRect)? {
-        guard action == .leftHalf || action == .rightHalf, screen.width > 0 else { return nil }
-        let slack = max(CGFloat(Defaults.gapSize.value) * 2 + 4, 8)
-        let fillsHeight = abs(window.minY - screen.minY) <= slack && abs(window.maxY - screen.maxY) <= slack
-        let onLeft = abs(window.minX - screen.minX) <= slack
-        let onRight = abs(window.maxX - screen.maxX) <= slack
-        guard fillsHeight, onLeft != onRight else { return nil }
+    struct Other {
+        let element: AccessibilityElement
+        let frame: CGRect
+    }
 
-        let divider = ((onLeft ? window.maxX : window.minX) - screen.minX) / screen.width
+    struct Plan {
+        let focusedAction: WindowAction
+        let focusedRect: CGRect
+        let neighbor: Other
+        let neighborRect: CGRect
+        let oldShare: CGFloat
+        let newShare: CGFloat
+    }
+
+    /// The window beside `focused`: facing edges within 4% of the screen width, sharing at least half the height.
+    static func neighbor(of focused: CGRect, among others: [Other], screen: CGRect) -> Other? {
+        let reach = screen.width * 0.04
+        return others
+            .filter { other in
+                let f = other.frame
+                guard !f.isNull, f.intersection(screen).width * f.intersection(screen).height >= f.width * f.height * 0.5 else { return false }
+                let sharedHeight = min(f.maxY, focused.maxY) - max(f.minY, focused.minY)
+                guard sharedHeight >= min(f.height, focused.height) * 0.5 else { return false }
+                return abs(f.minX - focused.maxX) <= reach || abs(focused.minX - f.maxX) <= reach
+            }
+            .min { a, b in edgeGap(a.frame, focused) < edgeGap(b.frame, focused) }
+    }
+
+    private static func edgeGap(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        min(abs(a.minX - b.maxX), abs(b.minX - a.maxX))
+    }
+
+    static func nextShare(from current: CGFloat, pressed: WindowAction) -> CGFloat {
         let tolerance: CGFloat = 0.02
-        let share = action == .leftHalf
-            ? shares.last { $0 < divider - tolerance } ?? shares[0]
-            : shares.first { $0 > divider + tolerance } ?? shares[shares.count - 1]
+        return pressed == .leftHalf
+            ? shares.last { $0 < current - tolerance } ?? shares[0]
+            : shares.first { $0 > current + tolerance } ?? shares[shares.count - 1]
+    }
+
+    static func plan(pressed: WindowAction, focused: CGRect, others: [Other], screen: CGRect) -> Plan? {
+        guard pressed == .leftHalf || pressed == .rightHalf, screen.width > 0,
+              let other = neighbor(of: focused, among: others, screen: screen) else { return nil }
+        let focusedIsLeft = focused.midX < other.frame.midX
+        let left = focusedIsLeft ? focused : other.frame
+        let right = focusedIsLeft ? other.frame : focused
+        let current = ((left.maxX + right.minX) / 2 - screen.minX) / screen.width
+        let share = nextShare(from: current, pressed: pressed)
         let x = screen.minX + (screen.width * share).rounded()
-        let rect = onLeft
-            ? CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
-            : CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
-        return (onLeft ? .leftHalf : .rightHalf, rect)
+        let leftRect = CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
+        let rightRect = CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
+        return Plan(focusedAction: focusedIsLeft ? .leftHalf : .rightHalf,
+                    focusedRect: focusedIsLeft ? leftRect : rightRect,
+                    neighbor: other,
+                    neighborRect: focusedIsLeft ? rightRect : leftRect,
+                    oldShare: current, newShare: share)
     }
 }
