@@ -540,11 +540,12 @@ enum ExecutionSource {
 }
 
 /// Moves the divider between the focused window and the window beside it one step toward the
-/// pressed arrow: left:right 1:3, 1:2, 1:1, 2:1, 3:1, stopping at either end. Which of the two is
+/// pressed arrow: left:right 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, stopping at either end, or earlier
+/// where a window will not get any narrower. Which of the two is
 /// focused does not matter. The pair is judged by ratio, not by exact pixels.
 /// Presses that come faster than `settle` are added up and the windows are resized once for them.
 enum DividerStep {
-    static let shares: [CGFloat] = [1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4]
+    static let shares: [CGFloat] = [1.0 / 5, 1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4, 4.0 / 5]
     static let settle: TimeInterval = 0.15
 
     struct Other {
@@ -556,6 +557,7 @@ enum DividerStep {
         let focused: AccessibilityElement
         let focusedId: CGWindowID
         let neighbor: AccessibilityElement
+        let neighborId: CGWindowID
         let focusedIsLeft: Bool
         let screen: CGRect
         var share: CGFloat
@@ -564,6 +566,18 @@ enum DividerStep {
     private static var pending: Pending?
     private static var lastApplied = Date.distantPast
     private static var scheduled: DispatchWorkItem?
+    /// Widths a window refused to go below, learned when it pushed back.
+    private static var learnedMinWidth = [CGWindowID: CGFloat]()
+
+    private static func minWidth(_ element: AccessibilityElement, _ id: CGWindowID) -> CGFloat {
+        max(element.minimumSize?.width ?? 0, learnedMinWidth[id] ?? 0)
+    }
+
+    /// Whether both windows fit their minimum widths with the divider at `share`.
+    static func fits(_ share: CGFloat, screen: CGRect, leftMin: CGFloat, rightMin: CGFloat) -> Bool {
+        let leftWidth = (screen.width * share).rounded()
+        return leftWidth >= leftMin && screen.width - leftWidth >= rightMin
+    }
 
     /// Returns false when the focused window has no window beside it, so the normal half action runs.
     static func handle(pressed: WindowAction, focused: AccessibilityElement, focusedId: CGWindowID?) -> Bool {
@@ -581,17 +595,24 @@ enum DividerStep {
                       element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
                 return Other(element: element, frame: element.frame.screenFlipped)
             }
-            guard let other = neighbor(of: focusedFrame, among: others, screen: screen) else { return false }
+            guard let other = neighbor(of: focusedFrame, among: others, screen: screen),
+                  let otherId = other.element.getWindowId() else { return false }
             let focusedIsLeft = focusedFrame.midX < other.frame.midX
             let left = focusedIsLeft ? focusedFrame : other.frame
             let right = focusedIsLeft ? other.frame : focusedFrame
             let share = ((left.maxX + right.minX) / 2 - screen.minX) / screen.width
-            state = Pending(focused: focused, focusedId: focusedId, neighbor: other.element,
+            state = Pending(focused: focused, focusedId: focusedId, neighbor: other.element, neighborId: otherId,
                             focusedIsLeft: focusedIsLeft, screen: screen, share: share)
         }
 
         let next = nextShare(from: state.share, pressed: pressed)
-        guard abs(next - state.share) > 0.001 else { return true }
+        let focusedMin = minWidth(state.focused, state.focusedId)
+        let neighborMin = minWidth(state.neighbor, state.neighborId)
+        guard abs(next - state.share) > 0.001,
+              fits(next, screen: state.screen,
+                   leftMin: state.focusedIsLeft ? focusedMin : neighborMin,
+                   rightMin: state.focusedIsLeft ? neighborMin : focusedMin)
+        else { return true }
         state.share = next
         pending = state
 
@@ -622,6 +643,30 @@ enum DividerStep {
         } else {
             state.neighbor.setFrame(neighborRect.screenFlipped)
             state.focused.setFrame(focusedRect.screenFlipped)
+        }
+        settleRefusal(state, leftRect: leftRect, rightRect: rightRect)
+    }
+
+    /// A window that stayed wider than asked keeps its width; the other one takes the rest of the screen,
+    /// and the refused width is remembered so the next press stops there instead of trying again.
+    private static func settleRefusal(_ state: Pending, leftRect: CGRect, rightRect: CGRect) {
+        let leftElement = state.focusedIsLeft ? state.focused : state.neighbor
+        let rightElement = state.focusedIsLeft ? state.neighbor : state.focused
+        let leftId = state.focusedIsLeft ? state.focusedId : state.neighborId
+        let rightId = state.focusedIsLeft ? state.neighborId : state.focusedId
+        let leftActual = leftElement.frame.screenFlipped
+        let rightActual = rightElement.frame.screenFlipped
+        let screen = state.screen
+        if leftActual.width > leftRect.width + 2 {
+            learnedMinWidth[leftId] = leftActual.width
+            let x = screen.minX + leftActual.width
+            leftElement.setFrame(CGRect(x: screen.minX, y: screen.minY, width: leftActual.width, height: screen.height).screenFlipped)
+            rightElement.setFrame(CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height).screenFlipped)
+        } else if rightActual.width > rightRect.width + 2 {
+            learnedMinWidth[rightId] = rightActual.width
+            let x = screen.maxX - rightActual.width
+            leftElement.setFrame(CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height).screenFlipped)
+            rightElement.setFrame(CGRect(x: x, y: screen.minY, width: rightActual.width, height: screen.height).screenFlipped)
         }
     }
 
