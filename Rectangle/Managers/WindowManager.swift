@@ -84,6 +84,11 @@ class WindowManager {
             return
         }
 
+        if Defaults.moveDividerOnSides.enabled, parameters.source == .keyboardShortcut,
+           DividerStep.handle(pressed: parameters.action, focused: windowElement, focusedId: windowId) {
+            return
+        }
+
         guard let move = planMove(windowElement, windowId: windowId, parameters: parameters),
               !finishIfAlreadyAchieved(move)
         else { return }
@@ -126,7 +131,7 @@ class WindowManager {
     /// Returns nil, after beeping, when the action can't be applied to this window.
     private func planMove(_ windowElement: AccessibilityElement, windowId: CGWindowID?,
                           parameters: ExecutionParameters) -> PlannedMove? {
-        var action = parameters.action
+        let action = parameters.action
 
         guard let screens = screenSelector.screens(for: windowElement, windowId: windowId, parameters: parameters) else {
             reject(parameters, reason: "Unable to obtain usable screens")
@@ -158,27 +163,10 @@ class WindowManager {
         let currentNormalizedRect = currentWindowRect.screenFlipped
         let currentWindow = Window(id: windowId, rect: currentNormalizedRect)
 
-        var dividerResult: WindowCalculationResult?
-        if Defaults.moveDividerOnSides.enabled, parameters.source == .keyboardShortcut,
-           action == .leftHalf || action == .rightHalf {
-            let screenFrame = usableScreens.currentScreen.adjustedVisibleFrame(ignoreTodo)
-            let others = AccessibilityElement.getAllWindowElements().compactMap { element -> DividerStep.Other? in
-                guard let id = element.getWindowId(), id != windowId,
-                      element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
-                return DividerStep.Other(element: element, frame: element.frame.screenFlipped)
-            }
-            if let step = DividerStep.plan(pressed: action, focused: currentNormalizedRect, others: others, screen: screenFrame) {
-                NSLog("DividerStep \(action.name) share \(step.oldShare) -> \(step.newShare)")
-                step.neighbor.element.setFrame(step.neighborRect.screenFlipped)
-                action = step.focusedAction
-                dividerResult = WindowCalculationResult(rect: step.focusedRect, screen: usableScreens.currentScreen, resultingAction: step.focusedAction)
-            }
-        }
-
         let windowCalculation = WindowCalculationFactory.calculationsByAction[action]
 
         let calculationParams = WindowCalculationParameters(window: currentWindow, usableScreens: usableScreens, action: action, lastAction: lastRectangleAction, ignoreTodo: ignoreTodo)
-        guard var calcResult = dividerResult ?? windowCalculation?.calculate(calculationParams) else {
+        guard var calcResult = windowCalculation?.calculate(calculationParams) else {
             reject(parameters, reason: "Nil calculation result")
             return nil
         }
@@ -554,21 +542,87 @@ enum ExecutionSource {
 /// Moves the divider between the focused window and the window beside it one step toward the
 /// pressed arrow: left:right 1:3, 1:2, 1:1, 2:1, 3:1, stopping at either end. Which of the two is
 /// focused does not matter. The pair is judged by ratio, not by exact pixels.
+/// Presses that come faster than `settle` are added up and the windows are resized once for them.
 enum DividerStep {
     static let shares: [CGFloat] = [1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4]
+    static let settle: TimeInterval = 0.15
 
     struct Other {
         let element: AccessibilityElement
         let frame: CGRect
     }
 
-    struct Plan {
-        let focusedAction: WindowAction
-        let focusedRect: CGRect
-        let neighbor: Other
-        let neighborRect: CGRect
-        let oldShare: CGFloat
-        let newShare: CGFloat
+    private struct Pending {
+        let focused: AccessibilityElement
+        let focusedId: CGWindowID
+        let neighbor: AccessibilityElement
+        let focusedIsLeft: Bool
+        let screen: CGRect
+        var share: CGFloat
+    }
+
+    private static var pending: Pending?
+    private static var lastApplied = Date.distantPast
+    private static var scheduled: DispatchWorkItem?
+
+    /// Returns false when the focused window has no window beside it, so the normal half action runs.
+    static func handle(pressed: WindowAction, focused: AccessibilityElement, focusedId: CGWindowID?) -> Bool {
+        guard pressed == .leftHalf || pressed == .rightHalf, let focusedId else { return false }
+
+        var state: Pending
+        if let current = pending, current.focusedId == focusedId {
+            state = current
+        } else {
+            let focusedFrame = focused.frame.screenFlipped
+            let center = CGPoint(x: focusedFrame.midX, y: focusedFrame.midY)
+            guard let screen = (NSScreen.screens.first { $0.frame.contains(center) })?.visibleFrame else { return false }
+            let others = AccessibilityElement.getAllWindowElements().compactMap { element -> Other? in
+                guard let id = element.getWindowId(), id != focusedId,
+                      element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
+                return Other(element: element, frame: element.frame.screenFlipped)
+            }
+            guard let other = neighbor(of: focusedFrame, among: others, screen: screen) else { return false }
+            let focusedIsLeft = focusedFrame.midX < other.frame.midX
+            let left = focusedIsLeft ? focusedFrame : other.frame
+            let right = focusedIsLeft ? other.frame : focusedFrame
+            let share = ((left.maxX + right.minX) / 2 - screen.minX) / screen.width
+            state = Pending(focused: focused, focusedId: focusedId, neighbor: other.element,
+                            focusedIsLeft: focusedIsLeft, screen: screen, share: share)
+        }
+
+        let next = nextShare(from: state.share, pressed: pressed)
+        guard abs(next - state.share) > 0.001 else { return true }
+        state.share = next
+        pending = state
+
+        scheduled?.cancel()
+        let wait = max(0, settle - Date().timeIntervalSince(lastApplied))
+        let work = DispatchWorkItem { apply() }
+        scheduled = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        return true
+    }
+
+    private static func apply() {
+        guard let state = pending else { return }
+        pending = nil
+        scheduled = nil
+        lastApplied = Date()
+        let screen = state.screen
+        let x = screen.minX + (screen.width * state.share).rounded()
+        let leftRect = CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
+        let rightRect = CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
+        let shrinking = state.focusedIsLeft ? leftRect.width < state.focused.frame.width : rightRect.width < state.focused.frame.width
+        let focusedRect = state.focusedIsLeft ? leftRect : rightRect
+        let neighborRect = state.focusedIsLeft ? rightRect : leftRect
+        // Shrink first, so the two windows never overlap on the way.
+        if shrinking {
+            state.focused.setFrame(focusedRect.screenFlipped)
+            state.neighbor.setFrame(neighborRect.screenFlipped)
+        } else {
+            state.neighbor.setFrame(neighborRect.screenFlipped)
+            state.focused.setFrame(focusedRect.screenFlipped)
+        }
     }
 
     /// The window beside `focused`: facing edges within 4% of the screen width, sharing at least half the height.
@@ -594,23 +648,5 @@ enum DividerStep {
         return pressed == .leftHalf
             ? shares.last { $0 < current - tolerance } ?? shares[0]
             : shares.first { $0 > current + tolerance } ?? shares[shares.count - 1]
-    }
-
-    static func plan(pressed: WindowAction, focused: CGRect, others: [Other], screen: CGRect) -> Plan? {
-        guard pressed == .leftHalf || pressed == .rightHalf, screen.width > 0,
-              let other = neighbor(of: focused, among: others, screen: screen) else { return nil }
-        let focusedIsLeft = focused.midX < other.frame.midX
-        let left = focusedIsLeft ? focused : other.frame
-        let right = focusedIsLeft ? other.frame : focused
-        let current = ((left.maxX + right.minX) / 2 - screen.minX) / screen.width
-        let share = nextShare(from: current, pressed: pressed)
-        let x = screen.minX + (screen.width * share).rounded()
-        let leftRect = CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
-        let rightRect = CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
-        return Plan(focusedAction: focusedIsLeft ? .leftHalf : .rightHalf,
-                    focusedRect: focusedIsLeft ? leftRect : rightRect,
-                    neighbor: other,
-                    neighborRect: focusedIsLeft ? rightRect : leftRect,
-                    oldShare: current, newShare: share)
     }
 }
