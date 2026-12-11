@@ -540,19 +540,35 @@ enum ExecutionSource {
 }
 
 /// Moves the divider between the focused window and the window beside it one step toward the
-/// pressed arrow: left:right 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, stopping at either end, or earlier
-/// where a window will not get any narrower. Which of the two is
-/// focused does not matter. The pair is judged by ratio, not by exact pixels.
-/// Presses that come faster than `settle` are added up and the windows are resized once for them.
+/// pressed arrow. Left/Right move the divider of a side-by-side pair, Up/Down the divider of a stacked
+/// pair: 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, stopping at either end, or earlier where a window will not
+/// get any smaller. Which of the two is focused does not matter. The pair is judged by ratio, not by
+/// exact pixels. Presses that come faster than `settle` are added up and applied as one resize.
 enum DividerStep {
     static let shares: [CGFloat] = [1.0 / 5, 1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4, 4.0 / 5]
     static let settle: TimeInterval = 0.15
 
-    /// One clean move per window: a window that grows moves first and then widens, one that shrinks
-    /// narrows first and then moves, so it never pokes past the screen edge or over its neighbor.
-    private static func place(_ element: AccessibilityElement, _ rect: CGRect) {
-        let growing = rect.width > element.frame.width
-        element.setFrame(rect, adjustSizeFirst: !growing)
+    enum Axis { case horizontal, vertical }
+
+    /// In Rectangle's flipped frames y grows upward, so the "low" window of a stacked pair is the bottom one.
+    struct Press {
+        let axis: Axis
+        let towardLow: Bool
+
+        init?(_ action: WindowAction) {
+            switch action {
+            case .leftHalf: self.init(axis: .horizontal, towardLow: true)
+            case .rightHalf: self.init(axis: .horizontal, towardLow: false)
+            case .bottomHalf: self.init(axis: .vertical, towardLow: true)
+            case .topHalf: self.init(axis: .vertical, towardLow: false)
+            default: return nil
+            }
+        }
+
+        private init(axis: Axis, towardLow: Bool) {
+            self.axis = axis
+            self.towardLow = towardLow
+        }
     }
 
     struct Other {
@@ -561,11 +577,12 @@ enum DividerStep {
     }
 
     private struct Pending {
+        let axis: Axis
         let focused: AccessibilityElement
         let focusedId: CGWindowID
         let neighbor: AccessibilityElement
         let neighborId: CGWindowID
-        let focusedIsLeft: Bool
+        let focusedIsLow: Bool
         let screen: CGRect
         var share: CGFloat
     }
@@ -575,27 +592,51 @@ enum DividerStep {
     private static var lastState: Pending?
     private static var lastApplied = Date.distantPast
     private static var scheduled: DispatchWorkItem?
-    /// Widths a window refused to go below, learned when it pushed back.
-    private static var learnedMinWidth = [CGWindowID: CGFloat]()
+    /// Sizes a window refused to go below along an axis, learned when it pushed back.
+    private static var learnedMin = [String: CGFloat]()
 
-    private static func minWidth(_ element: AccessibilityElement, _ id: CGWindowID) -> CGFloat {
-        max(element.minimumSize?.width ?? 0, learnedMinWidth[id] ?? 0)
+    private static func lo(_ r: CGRect, _ axis: Axis) -> CGFloat { axis == .horizontal ? r.minX : r.minY }
+    private static func hi(_ r: CGRect, _ axis: Axis) -> CGFloat { axis == .horizontal ? r.maxX : r.maxY }
+    private static func length(_ r: CGRect, _ axis: Axis) -> CGFloat { axis == .horizontal ? r.width : r.height }
+    private static func crossOverlap(_ a: CGRect, _ b: CGRect, _ axis: Axis) -> CGFloat {
+        axis == .horizontal ? min(a.maxY, b.maxY) - max(a.minY, b.minY) : min(a.maxX, b.maxX) - max(a.minX, b.minX)
+    }
+    private static func crossLength(_ r: CGRect, _ axis: Axis) -> CGFloat { axis == .horizontal ? r.height : r.width }
+
+    private static func minLength(_ element: AccessibilityElement, _ id: CGWindowID, _ axis: Axis) -> CGFloat {
+        let reported = axis == .horizontal ? element.minimumSize?.width : element.minimumSize?.height
+        return max(reported ?? 0, learnedMin["\(id)-\(axis)"] ?? 0)
     }
 
-    /// Whether both windows fit their minimum widths with the divider at `share`.
-    static func fits(_ share: CGFloat, screen: CGRect, leftMin: CGFloat, rightMin: CGFloat) -> Bool {
-        let leftWidth = (screen.width * share).rounded()
-        return leftWidth >= leftMin && screen.width - leftWidth >= rightMin
+    /// The two frames with the divider at `share` of the screen, measured from its low edge.
+    static func frames(_ share: CGFloat, screen: CGRect, axis: Axis) -> (low: CGRect, high: CGRect) {
+        let cut = (length(screen, axis) * share).rounded()
+        switch axis {
+        case .horizontal:
+            return (CGRect(x: screen.minX, y: screen.minY, width: cut, height: screen.height),
+                    CGRect(x: screen.minX + cut, y: screen.minY, width: screen.width - cut, height: screen.height))
+        case .vertical:
+            return (CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: cut),
+                    CGRect(x: screen.minX, y: screen.minY + cut, width: screen.width, height: screen.height - cut))
+        }
     }
 
-    /// Returns false when the focused window has no window beside it, so the normal half action runs.
-    static func handle(pressed: WindowAction, focused: AccessibilityElement, focusedId: CGWindowID?) -> Bool {
-        guard pressed == .leftHalf || pressed == .rightHalf, let focusedId else { return false }
+    /// Whether both windows keep their minimum sizes with the divider at `share`.
+    static func fits(_ share: CGFloat, screen: CGRect, axis: Axis, lowMin: CGFloat, highMin: CGFloat) -> Bool {
+        let f = frames(share, screen: screen, axis: axis)
+        return length(f.low, axis) >= lowMin && length(f.high, axis) >= highMin
+    }
+
+    /// Returns false when the focused window has no window beside it on that axis, so the normal half action runs.
+    static func handle(pressed action: WindowAction, focused: AccessibilityElement, focusedId: CGWindowID?) -> Bool {
+        guard let press = Press(action), let focusedId else { return false }
+        let axis = press.axis
 
         var state: Pending
-        if let current = pending, current.focusedId == focusedId {
+        if let current = pending, current.focusedId == focusedId, current.axis == axis {
             state = current
-        } else if let recent = lastState, recent.focusedId == focusedId, Date().timeIntervalSince(lastApplied) < 1.0 {
+        } else if let recent = lastState, recent.focusedId == focusedId, recent.axis == axis,
+                  Date().timeIntervalSince(lastApplied) < 1.0 {
             state = recent
         } else {
             let focusedFrame = focused.frame.screenFlipped
@@ -606,23 +647,23 @@ enum DividerStep {
                       element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
                 return Other(element: element, frame: element.frame.screenFlipped)
             }
-            guard let other = neighbor(of: focusedFrame, among: others, screen: screen),
+            guard let other = neighbor(of: focusedFrame, among: others, screen: screen, axis: axis),
                   let otherId = other.element.getWindowId() else { return false }
-            let focusedIsLeft = focusedFrame.midX < other.frame.midX
-            let left = focusedIsLeft ? focusedFrame : other.frame
-            let right = focusedIsLeft ? other.frame : focusedFrame
-            let share = ((left.maxX + right.minX) / 2 - screen.minX) / screen.width
-            state = Pending(focused: focused, focusedId: focusedId, neighbor: other.element, neighborId: otherId,
-                            focusedIsLeft: focusedIsLeft, screen: screen, share: share)
+            let focusedIsLow = lo(focusedFrame, axis) + length(focusedFrame, axis) / 2 < lo(other.frame, axis) + length(other.frame, axis) / 2
+            let low = focusedIsLow ? focusedFrame : other.frame
+            let high = focusedIsLow ? other.frame : focusedFrame
+            let share = ((hi(low, axis) + lo(high, axis)) / 2 - lo(screen, axis)) / length(screen, axis)
+            state = Pending(axis: axis, focused: focused, focusedId: focusedId, neighbor: other.element, neighborId: otherId,
+                            focusedIsLow: focusedIsLow, screen: screen, share: share)
         }
 
-        let next = nextShare(from: state.share, pressed: pressed)
-        let focusedMin = minWidth(state.focused, state.focusedId)
-        let neighborMin = minWidth(state.neighbor, state.neighborId)
+        let next = nextShare(from: state.share, towardLow: press.towardLow)
+        let focusedMin = minLength(state.focused, state.focusedId, axis)
+        let neighborMin = minLength(state.neighbor, state.neighborId, axis)
         guard abs(next - state.share) > 0.001,
-              fits(next, screen: state.screen,
-                   leftMin: state.focusedIsLeft ? focusedMin : neighborMin,
-                   rightMin: state.focusedIsLeft ? neighborMin : focusedMin)
+              fits(next, screen: state.screen, axis: axis,
+                   lowMin: state.focusedIsLow ? focusedMin : neighborMin,
+                   highMin: state.focusedIsLow ? neighborMin : focusedMin)
         else { return true }
         state.share = next
         pending = state
@@ -635,74 +676,78 @@ enum DividerStep {
         return true
     }
 
+    /// One clean move per window: a window that grows moves first and then grows, one that shrinks
+    /// shrinks first and then moves, so it never pokes past the screen edge or over its neighbor.
+    private static func place(_ element: AccessibilityElement, _ rect: CGRect) {
+        let current = element.frame
+        let growing = rect.width > current.width || rect.height > current.height
+        element.setFrame(rect.screenFlipped, adjustSizeFirst: !growing)
+    }
+
     private static func apply() {
         guard let state = pending else { return }
         pending = nil
         lastState = state
         scheduled = nil
         lastApplied = Date()
-        let screen = state.screen
-        let x = screen.minX + (screen.width * state.share).rounded()
-        let leftRect = CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
-        let rightRect = CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
-        let shrinking = state.focusedIsLeft ? leftRect.width < state.focused.frame.width : rightRect.width < state.focused.frame.width
-        let focusedRect = state.focusedIsLeft ? leftRect : rightRect
-        let neighborRect = state.focusedIsLeft ? rightRect : leftRect
-        // Shrink first, so the two windows never overlap on the way.
-        if shrinking {
-            place(state.focused, focusedRect.screenFlipped)
-            place(state.neighbor, neighborRect.screenFlipped)
+        let axis = state.axis
+        let f = frames(state.share, screen: state.screen, axis: axis)
+        let focusedRect = state.focusedIsLow ? f.low : f.high
+        let neighborRect = state.focusedIsLow ? f.high : f.low
+        if length(focusedRect, axis) < length(state.focused.frame, axis) {
+            place(state.focused, focusedRect)
+            place(state.neighbor, neighborRect)
         } else {
-            place(state.neighbor, neighborRect.screenFlipped)
-            place(state.focused, focusedRect.screenFlipped)
+            place(state.neighbor, neighborRect)
+            place(state.focused, focusedRect)
         }
-        settleRefusal(state, leftRect: leftRect, rightRect: rightRect)
+        settleRefusal(state, low: f.low, high: f.high)
     }
 
-    /// A window that stayed wider than asked keeps its width; the other one takes the rest of the screen,
-    /// and the refused width is remembered so the next press stops there instead of trying again.
-    private static func settleRefusal(_ state: Pending, leftRect: CGRect, rightRect: CGRect) {
-        let leftElement = state.focusedIsLeft ? state.focused : state.neighbor
-        let rightElement = state.focusedIsLeft ? state.neighbor : state.focused
-        let leftId = state.focusedIsLeft ? state.focusedId : state.neighborId
-        let rightId = state.focusedIsLeft ? state.neighborId : state.focusedId
-        let leftActual = leftElement.frame.screenFlipped
-        let rightActual = rightElement.frame.screenFlipped
-        let screen = state.screen
-        if leftActual.width > leftRect.width + 2 {
-            learnedMinWidth[leftId] = leftActual.width
-            let x = screen.minX + leftActual.width
-            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: leftActual.width, height: screen.height).screenFlipped)
-            place(rightElement, CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height).screenFlipped)
-        } else if rightActual.width > rightRect.width + 2 {
-            learnedMinWidth[rightId] = rightActual.width
-            let x = screen.maxX - rightActual.width
-            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height).screenFlipped)
-            place(rightElement, CGRect(x: x, y: screen.minY, width: rightActual.width, height: screen.height).screenFlipped)
+    /// A window that stayed bigger than asked keeps its size; the other one takes the rest of the screen,
+    /// and the refused size is remembered so the next press stops there instead of trying again.
+    private static func settleRefusal(_ state: Pending, low: CGRect, high: CGRect) {
+        let axis = state.axis
+        let lowElement = state.focusedIsLow ? state.focused : state.neighbor
+        let highElement = state.focusedIsLow ? state.neighbor : state.focused
+        let lowId = state.focusedIsLow ? state.focusedId : state.neighborId
+        let highId = state.focusedIsLow ? state.neighborId : state.focusedId
+        let lowActual = length(lowElement.frame, axis)
+        let highActual = length(highElement.frame, axis)
+        let total = length(state.screen, axis)
+        if lowActual > length(low, axis) + 2 {
+            learnedMin["\(lowId)-\(axis)"] = lowActual
+            let f = frames(lowActual / total, screen: state.screen, axis: axis)
+            place(lowElement, f.low)
+            place(highElement, f.high)
+        } else if highActual > length(high, axis) + 2 {
+            learnedMin["\(highId)-\(axis)"] = highActual
+            let f = frames((total - highActual) / total, screen: state.screen, axis: axis)
+            place(lowElement, f.low)
+            place(highElement, f.high)
         }
     }
 
-    /// The window beside `focused`: facing edges within 4% of the screen width, sharing at least half the height.
-    static func neighbor(of focused: CGRect, among others: [Other], screen: CGRect) -> Other? {
-        let reach = screen.width * 0.04
+    /// The window beside `focused` on `axis`: facing edges within 4% of the screen, sharing at least half the other side.
+    static func neighbor(of focused: CGRect, among others: [Other], screen: CGRect, axis: Axis) -> Other? {
+        let reach = length(screen, axis) * 0.04
         return others
             .filter { other in
                 let f = other.frame
                 guard !f.isNull, f.intersection(screen).width * f.intersection(screen).height >= f.width * f.height * 0.5 else { return false }
-                let sharedHeight = min(f.maxY, focused.maxY) - max(f.minY, focused.minY)
-                guard sharedHeight >= min(f.height, focused.height) * 0.5 else { return false }
-                return abs(f.minX - focused.maxX) <= reach || abs(focused.minX - f.maxX) <= reach
+                guard crossOverlap(f, focused, axis) >= min(crossLength(f, axis), crossLength(focused, axis)) * 0.5 else { return false }
+                return abs(lo(f, axis) - hi(focused, axis)) <= reach || abs(lo(focused, axis) - hi(f, axis)) <= reach
             }
-            .min { a, b in edgeGap(a.frame, focused) < edgeGap(b.frame, focused) }
+            .min { a, b in edgeGap(a.frame, focused, axis) < edgeGap(b.frame, focused, axis) }
     }
 
-    private static func edgeGap(_ a: CGRect, _ b: CGRect) -> CGFloat {
-        min(abs(a.minX - b.maxX), abs(b.minX - a.maxX))
+    private static func edgeGap(_ a: CGRect, _ b: CGRect, _ axis: Axis) -> CGFloat {
+        min(abs(lo(a, axis) - hi(b, axis)), abs(lo(b, axis) - hi(a, axis)))
     }
 
-    static func nextShare(from current: CGFloat, pressed: WindowAction) -> CGFloat {
+    static func nextShare(from current: CGFloat, towardLow: Bool) -> CGFloat {
         let tolerance: CGFloat = 0.02
-        return pressed == .leftHalf
+        return towardLow
             ? shares.last { $0 < current - tolerance } ?? shares[0]
             : shares.first { $0 > current + tolerance } ?? shares[shares.count - 1]
     }
