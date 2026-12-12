@@ -619,7 +619,7 @@ enum DividerStep {
         let next = nextShare(from: state.share, pressed: pressed)
         let focusedMin = minWidth(state.focused, state.focusedId)
         let neighborMin = minWidth(state.neighbor, state.neighborId)
-        guard abs(next - state.share) > 0.001,
+        guard abs(next - state.share) > 0.02,
               fits(next, screen: state.screen,
                    leftMin: state.focusedIsLeft ? focusedMin : neighborMin,
                    rightMin: state.focusedIsLeft ? neighborMin : focusedMin)
