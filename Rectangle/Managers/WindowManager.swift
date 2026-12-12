@@ -590,7 +590,9 @@ enum DividerStep {
 
     /// Returns false when the focused window has no window beside it, so the normal half action runs.
     static func handle(pressed: WindowAction, focused: AccessibilityElement, focusedId: CGWindowID?) -> Bool {
-        guard pressed == .leftHalf || pressed == .rightHalf, let focusedId else { return false }
+        guard pressed == .leftHalf || pressed == .rightHalf, let focusedId,
+              focused.isResizable(), focused.isSheet != true, focused.isSystemDialog != true,
+              !TodoManager.isTodoWindow(focusedId) else { return false }
 
         var state: Pending
         if let current = pending, current.focusedId == focusedId {
@@ -600,9 +602,9 @@ enum DividerStep {
         } else {
             let focusedFrame = focused.frame.screenFlipped
             let center = CGPoint(x: focusedFrame.midX, y: focusedFrame.midY)
-            guard let screen = (NSScreen.screens.first { $0.frame.contains(center) })?.visibleFrame else { return false }
+            guard let screen = (NSScreen.screens.first { $0.frame.contains(center) })?.adjustedVisibleFrame() else { return false }
             let others = AccessibilityElement.getAllWindowElements().compactMap { element -> Other? in
-                guard let id = element.getWindowId(), id != focusedId,
+                guard let id = element.getWindowId(), id != focusedId, !TodoManager.isTodoWindow(id),
                       element.isWindow == true, element.isMinimized != true, element.isResizable() else { return nil }
                 return Other(element: element, frame: element.frame.screenFlipped)
             }
@@ -675,15 +677,18 @@ enum DividerStep {
         if leftActual.width > leftRect.width + 2 {
             learnedMinWidth[leftId] = leftActual.width
             let x = screen.minX + leftActual.width
+            lastState?.share = (x - screen.minX) / screen.width
             place(rightElement, CGRect(x: x, y: rightActual.minY, width: screen.maxX - x, height: rightActual.height).screenFlipped)
         } else if rightActual.width > rightRect.width + 2 {
             learnedMinWidth[rightId] = rightActual.width
             let x = screen.maxX - rightActual.width
+            lastState?.share = (x - screen.minX) / screen.width
             place(leftElement, CGRect(x: screen.minX, y: leftActual.minY, width: x - screen.minX, height: leftActual.height).screenFlipped)
         }
     }
 
-    /// The window beside `focused`: facing edges within 4% of the screen width, sharing at least half the height.
+    /// The window beside `focused`: facing edges within 4% of the screen width, sharing at least 80% of the
+    /// shorter height, and the two together reaching both sides of the screen (a split, not loose windows).
     static func neighbor(of focused: CGRect, among others: [Other], screen: CGRect) -> Other? {
         let reach = screen.width * 0.04
         return others
@@ -691,8 +696,11 @@ enum DividerStep {
                 let f = other.frame
                 guard !f.isNull, f.intersection(screen).width * f.intersection(screen).height >= f.width * f.height * 0.5 else { return false }
                 let sharedHeight = min(f.maxY, focused.maxY) - max(f.minY, focused.minY)
-                guard sharedHeight >= min(f.height, focused.height) * 0.5 else { return false }
-                return abs(f.minX - focused.maxX) <= reach || abs(focused.minX - f.maxX) <= reach
+                guard sharedHeight >= min(f.height, focused.height) * 0.8 else { return false }
+                let left = f.midX < focused.midX ? f : focused
+                let right = f.midX < focused.midX ? focused : f
+                guard abs(left.minX - screen.minX) <= reach, abs(right.maxX - screen.maxX) <= reach else { return false }
+                return abs(right.minX - left.maxX) <= reach
             }
             .min { a, b in edgeGap(a.frame, focused) < edgeGap(b.frame, focused) }
     }
