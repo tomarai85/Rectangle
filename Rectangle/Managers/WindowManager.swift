@@ -643,8 +643,11 @@ enum DividerStep {
         lastApplied = Date()
         let screen = state.screen
         let x = screen.minX + (screen.width * state.share).rounded()
-        let leftRect = CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height)
-        let rightRect = CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height)
+        // Only the divider moves: each window keeps its own top and height.
+        let leftNow = (state.focusedIsLeft ? state.focused : state.neighbor).frame.screenFlipped
+        let rightNow = (state.focusedIsLeft ? state.neighbor : state.focused).frame.screenFlipped
+        let leftRect = CGRect(x: screen.minX, y: leftNow.minY, width: x - screen.minX, height: leftNow.height)
+        let rightRect = CGRect(x: x, y: rightNow.minY, width: screen.maxX - x, height: rightNow.height)
         let shrinking = state.focusedIsLeft ? leftRect.width < state.focused.frame.width : rightRect.width < state.focused.frame.width
         let focusedRect = state.focusedIsLeft ? leftRect : rightRect
         let neighborRect = state.focusedIsLeft ? rightRect : leftRect
@@ -672,13 +675,11 @@ enum DividerStep {
         if leftActual.width > leftRect.width + 2 {
             learnedMinWidth[leftId] = leftActual.width
             let x = screen.minX + leftActual.width
-            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: leftActual.width, height: screen.height).screenFlipped)
-            place(rightElement, CGRect(x: x, y: screen.minY, width: screen.maxX - x, height: screen.height).screenFlipped)
+            place(rightElement, CGRect(x: x, y: rightActual.minY, width: screen.maxX - x, height: rightActual.height).screenFlipped)
         } else if rightActual.width > rightRect.width + 2 {
             learnedMinWidth[rightId] = rightActual.width
             let x = screen.maxX - rightActual.width
-            place(leftElement, CGRect(x: screen.minX, y: screen.minY, width: x - screen.minX, height: screen.height).screenFlipped)
-            place(rightElement, CGRect(x: x, y: screen.minY, width: rightActual.width, height: screen.height).screenFlipped)
+            place(leftElement, CGRect(x: screen.minX, y: leftActual.minY, width: x - screen.minX, height: leftActual.height).screenFlipped)
         }
     }
 
